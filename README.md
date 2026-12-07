@@ -128,19 +128,19 @@ appsecai logout --force
 
 Key `submit` flags:
 
-| Flag                          | Description                                                                                                                                      |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `-r, --repo <owner/repo>`     | Repository (required)                                                                                                                            |
-| `-b, --branch <branch>`       | Branch to remediate (required)                                                                                                                   |
-| `--files <paths>`             | Comma- or newline-separated vulnerability result files; supports simple `*` and `**` globs                                                       |
-| `--auto-create-prs`           | Enable automatic PR creation (PRs are not created by default)                                                                                    |
-| `--no-auto-remediate`         | Skip remediation and validation for this run. Remediation is on by default unless organization or application settings turn it off               |
-| `-m, --mode <mode>`           | Processing mode (`individual_cc` default; `group_cc` groups related vulnerabilities; `individual` keeps one PR per finding without code context) |
-| `--pr-audience <values>`      | Target generated PR content for `security`, `engineering`, or both audiences                                                                     |
-| `--allow-missing-repo-access` | Start the run even if the AppSecAI GitHub App cannot yet push to the target repo (default: off; without it, submit fails fast). See below.       |
-| `--idempotency-key <key>`     | Continue an earlier submit whose outcome was unknown without creating a second run (default: a new key for each submit). See below.              |
+| Flag                          | Description                                                                                                                                                                                                     |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-r, --repo <owner/repo>`     | Repository (required)                                                                                                                                                                                           |
+| `-b, --branch <branch>`       | Branch to remediate (required)                                                                                                                                                                                  |
+| `--files <paths>`             | Comma- or newline-separated vulnerability result files; supports simple `*` and `**` globs                                                                                                                      |
+| `--auto-create-prs`           | Enable automatic PR creation (PRs are not created by default)                                                                                                                                                   |
+| `--no-auto-remediate`         | Skip remediation and validation for this run. Remediation is on by default unless organization or application settings turn it off                                                                              |
+| `-m, --mode <mode>`           | Processing mode (default: the server default (grouped, smart); `group_cc` groups related vulnerabilities; `individual_cc` keeps one PR per finding; `individual` keeps one PR per finding without code context) |
+| `--pr-audience <values>`      | Target generated PR content for `security`, `engineering`, or both audiences                                                                                                                                    |
+| `--allow-missing-repo-access` | Start the run even if the AppSecAI GitHub App cannot yet push to the target repo (default: off; without it, submit fails fast). See below.                                                                      |
+| `--idempotency-key <key>`     | Continue an earlier submit whose outcome was unknown without creating a second run (default: a new key for each submit). See below.                                                                             |
 
-Use `--mode group_cc` when you want fewer, consolidated remediation PRs.
+Without `--mode`, the CLI sends no processing mode and the server default applies: grouped remediation with the smart grouping strategy. Pass `--mode` only to choose a different mode for one submission. Without `--max-vulnerabilities-per-pr`, the repository grouping settings or the server default set the per-PR limit.
 
 CSV, TSV, and XML content is accepted by the CLI and validated by the backend. Use `--skip-content-validation` when you want JSON/SARIF content checks delegated to the backend as well.
 
