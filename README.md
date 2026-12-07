@@ -109,6 +109,17 @@ appsecai logout --force
 | `appsecai submit --files <paths> -r <owner/repo> -b <branch>`                 | Submit multiple files as one multi-SAST run                                                                    |
 | `appsecai watch <run-id> [--org-id <org-id>]`                                 | Watch fix progress live; CI flags can fail on timeout and write summaries                                      |
 | `appsecai status <run-id> [--org-id <org-id>] [-j]`                           | Check fix status snapshot; `-j/--json` outputs JSON                                                            |
+| `appsecai vulnerabilities run <run-id> --org-id <org-id>`                     | List paginated per-finding reachability, exploitability, severity provenance, risk, remediation result and PR  |
+| `appsecai vulnerabilities detail <vulnerability-id> --org-id <org-id>`        | Show one finding: location, remediation, validation checks and failure reasons, PR and state                   |
+| `appsecai vulnerabilities diff <vulnerability-id> --org-id <org-id>`          | Show the fix as a unified diff, including findings without a pull request                                      |
+| `appsecai vulnerabilities create-pr <vulnerability-id> --org-id <org-id>`     | Approve a finding's fix and open its pull request later (`--dry-run` to preview, `--yes` to confirm)           |
+| `appsecai runs list --org-id <org-id>`                                        | List organization runs with ID, status, repository, branch and creation time                                   |
+| `appsecai runs get <run-id> --org-id <org-id>`                                | Show one run with its fix counts (fixed, validation failed, manual review, skipped by policy, PRs, fix rate)   |
+| `appsecai runs findings <run-id> --org-id <org-id>`                           | List per-finding outcomes with reasons and PRs; `--outcome` filters, `--json` for scripting                    |
+| `appsecai runs prs <run-id> --org-id <org-id>`                                | List the run's pull requests with state                                                                        |
+| `appsecai runs issues <run-id> --org-id <org-id>`                             | List the run's GitHub issues                                                                                   |
+| `appsecai runs summary <run-id> --org-id <org-id> [--force]`                  | Compute (or recompute) the run summary                                                                         |
+| `appsecai runs create-prs <run-id> --org-id <org-id>`                         | Open the pull requests a run has not opened yet (`--dry-run` to preview, `--yes` to confirm)                   |
 | `appsecai results <run-id> [--show] [--download] [-j] [--include-fixed-code]` | Preview run results, show grouped inline output, download the full artifact, or print it as JSON (`-j/--json`) |
 | `appsecai logout [-f]`                                                        | Remove stored credentials; `-f/--force` skips confirmation                                                     |
 | `appsecai doctor [--repo <owner/repo>] [--file <path>] [-j]`                  | Diagnose auth, endpoint, repository, backend, and file setup                                                   |
@@ -123,9 +134,11 @@ Key `submit` flags:
 | `-b, --branch <branch>`       | Branch to remediate (required)                                                                                                                   |
 | `--files <paths>`             | Comma- or newline-separated vulnerability result files; supports simple `*` and `**` globs                                                       |
 | `--auto-create-prs`           | Enable automatic PR creation (PRs are not created by default)                                                                                    |
+| `--no-auto-remediate`         | Skip remediation and validation for this run. Remediation is on by default unless organization or application settings turn it off               |
 | `-m, --mode <mode>`           | Processing mode (`individual_cc` default; `group_cc` groups related vulnerabilities; `individual` keeps one PR per finding without code context) |
 | `--pr-audience <values>`      | Target generated PR content for `security`, `engineering`, or both audiences                                                                     |
 | `--allow-missing-repo-access` | Start the run even if the AppSecAI GitHub App cannot yet push to the target repo (default: off; without it, submit fails fast). See below.       |
+| `--idempotency-key <key>`     | Continue an earlier submit whose outcome was unknown without creating a second run (default: a new key for each submit). See below.              |
 
 Use `--mode group_cc` when you want fewer, consolidated remediation PRs.
 
@@ -150,6 +163,24 @@ access is granted.
 appsecai submit results.sarif --repo myorg/myrepo --branch main --allow-missing-repo-access
 ```
 
+### Retries and duplicate runs
+
+Each `submit` sends one idempotency key on every attempt. When the server
+honours it, the CLI resends after a gateway error, a timeout or a dropped
+connection, and the server returns the run the first attempt created instead
+of creating a second one. If the submit still fails in a way that leaves its
+outcome unknown, the CLI prints the key to reuse:
+
+```bash
+appsecai submit results.sarif --repo myorg/myrepo --branch main --idempotency-key <key>
+```
+
+Run the same command with the same files: the server returns the earlier run if
+it exists and creates it once if it does not. A different request with the same
+key is rejected with `IDEMPOTENCY_KEY_REUSED`. Against a server that does not
+honour idempotency keys, the CLI does not resend a submit that may have reached
+the server and instead asks you to check `appsecai runs list` or the dashboard.
+
 Key `watch` flags:
 
 | Flag                    | Description                                                     |
@@ -169,6 +200,45 @@ Key `results` flags:
 | `--download`           | Download full JSON artifact to `appsecai-results-<run-id>.json`                                                    |
 | `-j, --json`           | Print the full results payload to stdout as exactly one parseable JSON document (progress and errors go to stderr) |
 | `--include-fixed-code` | Include fixed-code payload in `--show`, `--download`, or `--json` output                                           |
+
+Key `vulnerabilities run` flags:
+
+| Flag                            | Description                                                                       |
+| ------------------------------- | --------------------------------------------------------------------------------- |
+| `--org-id <org-id>`             | Organization scope required by the canonical run-vulnerabilities API              |
+| `--limit <count>`               | Maximum findings to return (default: `20`)                                        |
+| `--offset <count>`              | Number of findings to skip (default: `0`)                                         |
+| `--remediation-result <result>` | Filter: `fixed`, `unable_to_fix` or `not_scheduled`                               |
+| `--triage-result <result>`      | Filter: `true_positive`, `false_positive` or `inconclusive`                       |
+| `--fix-status <status>`         | Filter by remediation status                                                      |
+| `--status <status>`             | Filter by vulnerability status                                                    |
+| `--severity <severity>`         | Filter: `critical`, `high`, `medium`, `low` or `info`                             |
+| `--cwe <cwe>`                   | Filter by CWE, for example `CWE-79`                                               |
+| `--json`                        | Print the full versioned assessment payload without flattening or renaming fields |
+
+#### Fix counts
+
+`status`, `watch`, `results`, `runs get` and `runs findings` report the same fix counts for a finished run:
+**Fixed**, **Validation failed**, **Manual review** and **Skipped by policy** (these never overlap), any other
+non-zero outcome, **Never attempted** (findings remediation was not tried for; it overlaps the others), **PRs
+opened**, and **Fix rate** (fixed divided by true positives). The counts come from the server's typed outcome
+summary; when an older server does not send it, the CLI falls back to the legacy summary fields and says so.
+`status --json`, `watch --json` and `watch --summary-json` add a `fix_results` object with these counts and report
+the raw server `run_status` (for example `completed_with_warnings`).
+
+#### Fixes without pull requests, and late pull requests
+
+Runs do not open pull requests by default. `vulnerabilities diff` prints the fix for a finding as a unified diff
+(the server's patch, or the same diff computed locally from the original and fixed code). To publish later, use
+`vulnerabilities create-pr` for one finding or `runs create-prs` for every fix in a run that has no pull request yet.
+Both need `--yes`, and both support `--dry-run`. `runs create-prs` never closes or recreates existing pull requests;
+`--payload-id` (repeatable) limits it to specific PR payloads. Commands that a server does not support yet print
+"not supported by this server version".
+
+Human output uses concise labels and fails closed for unverified or future reachability values. It keeps
+verified **Reachable**, **Likely reachable**, **Not reachable**, **Not applicable**, and **Unknown**
+distinct; shows exploitability as an evidence-backed band; and reports inherent severity/provenance
+separately from risk or priority. Use `vulnerabilities detail` or `--json` for complete evidence.
 
 ---
 
@@ -221,6 +291,11 @@ appsecai results <run-id> --download
 appsecai results <run-id> --json
 appsecai results <run-id> --json | jq '.summary'
 
+# Per-finding intelligence from the org-scoped canonical endpoint
+appsecai vulnerabilities run <run-id> --org-id <org-id> --limit 20
+appsecai vulnerabilities run <run-id> --org-id <org-id> --offset 20 --limit 20
+appsecai vulnerabilities run <run-id> --org-id <org-id> --json | jq '.vulnerabilities'
+
 # Show grouped output with per-file fixed code blocks
 appsecai results <run-id> --show --include-fixed-code
 
@@ -236,26 +311,16 @@ Typical post-completion evaluation sequence:
 
 #### Interpreting consistency signals
 
-The `results` command surfaces coverage differences as `[SUMMARY_COUNT_MISMATCH]` warnings. The
-message text distinguishes two lifecycle phases:
+The `results` command compares `summary.total_vulnerabilities` with the findings named in `finding_results` and the
+PR, issue and manual-review rows. Differences surface as `[SUMMARY_COUNT_MISMATCH]` warnings, with message text for
+two lifecycle phases:
 
-- **Advisory** (non-terminal runs such as `in_progress`): row coverage can be partial while the run
-  is still executing. Re-check after the run completes.
-- **Actionable** (terminal runs: `completed`, `failed`, `cancelled`): a difference on a finished run
-  warrants investigation. Use `--download` to inspect the raw artifact.
+- **Advisory** (runs still in progress): row coverage can be partial while the run is still executing. Re-check after
+  the run completes.
+- **Actionable** (finished runs, for example `completed`, `completed_with_warnings`, `failed`, `cancelled`): a
+  difference on a finished run warrants investigation. Use `--download` to inspect the raw artifact.
 
-Counter semantics — these counters represent **different dimensions** and may not be equal even for
-correct data:
-
-| Counter A                                                     | Counter B                          | Expected relationship  |
-| ------------------------------------------------------------- | ---------------------------------- | ---------------------- |
-| `covered_vulnerability_count + uncovered_vulnerability_count` | `summary.total_vulnerabilities`    | MUST equal             |
-| `sum(uncovered_reasons)`                                      | `uncovered_vulnerability_count`    | MUST equal             |
-| Distinct PR URL count                                         | Vulnerability-indexed PR row count | Intentionally distinct |
-
-When `uncovered_reasons` is present in the payload, `--show` renders a bucket breakdown using
-canonical labels (`Deduplicated findings`, `Filtered by policy`, `No remediation artifact produced`)
-with a sanitized fallback for unrecognised keys.
+Distinct PR URL count and vulnerability-indexed PR row count are intentionally different dimensions.
 
 Grouped PR rows include a grouped-fix line when the server provides grouping metadata, for example
 `Grouped fix: PR #3422 fixes 2 vulnerabilities`.
