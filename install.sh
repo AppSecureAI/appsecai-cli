@@ -17,6 +17,55 @@ LEGACY_INSTALL_PATH="${INSTALL_DIR}/appsecai-cli"
 # Set APPSECAI_ALLOW_INSECURE=1 to bypass checksum verification (testing/dev only)
 ALLOW_INSECURE="${APPSECAI_ALLOW_INSECURE:-0}"
 
+# Validate the release tag before it can become part of a download URL.
+validate_appsecai_version() {
+  local candidate="$1"
+  # Character ranges below must match ASCII only, whatever the caller's locale.
+  local LC_ALL=C
+  # Bound URLs and validation work; under the C locale this is a byte count.
+  if [[ ${#candidate} -gt 128 ]]; then
+    return 1
+  fi
+  local version_pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
+
+  if [[ "$candidate" == "latest" ]]; then
+    return 0
+  fi
+
+  # Keep the input to SemVer's ASCII alphabet. This also rejects build
+  # metadata and line breaks before Bash's regular expression is evaluated.
+  case "$candidate" in
+    *[!A-Za-z0-9.-]*|'')
+      return 1
+      ;;
+  esac
+
+  if [[ ! "$candidate" =~ $version_pattern ]]; then
+    return 1
+  fi
+
+  # SemVer numeric prerelease identifiers may not contain leading zeroes.
+  if [[ "$candidate" == *-* ]]; then
+    local prerelease="${candidate#*-}"
+    local -a prerelease_identifiers
+    local identifier
+    IFS='.' read -r -a prerelease_identifiers <<< "$prerelease"
+    for identifier in "${prerelease_identifiers[@]}"; do
+      if [[ "$identifier" =~ ^[0-9]+$ && "$identifier" == 0* && "$identifier" != "0" ]]; then
+        return 1
+      fi
+    done
+  fi
+
+  return 0
+}
+
+if ! validate_appsecai_version "$VERSION"; then
+  echo -e "${RED}Error: Invalid APPSECAI_VERSION.${NC}"
+  echo "Use 'latest' or 'vMAJOR.MINOR.PATCH' with an optional SemVer prerelease suffix."
+  exit 1
+fi
+
 # Detect OS and architecture
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -125,6 +174,22 @@ fi
 # Download binary
 echo -e "${BLUE}→${NC} Downloading appsecai CLI..."
 TMP_FILE="/tmp/appsecai-$$"
+# Clean only paths created by this invocation, including destination staging.
+STAGING_DIR=""
+STAGING_USES_SUDO=0
+cleanup_install() {
+  rm -f "$TMP_FILE" "${TMP_CHECKSUM:-}"
+  if [ -n "$STAGING_DIR" ]; then
+    if [ "$STAGING_USES_SUDO" -eq 1 ]; then
+      sudo rm -f "$STAGING_DIR/appsecai"
+      sudo rmdir "$STAGING_DIR"
+    else
+      rm -f "$STAGING_DIR/appsecai"
+      rmdir "$STAGING_DIR"
+    fi
+  fi
+}
+trap cleanup_install EXIT
 
 if [ "$DOWNLOADER" = "curl" ]; then
   if ! curl -fsSL "$DOWNLOAD_URL" -o "$TMP_FILE"; then
@@ -368,7 +433,37 @@ install_binary() {
 
 # Integrity verified above — now safe to validate format and install
 validate_binary_format "$TMP_FILE"
-install_binary "$TMP_FILE" "$INSTALL_PATH"
+# Stage on the destination filesystem: /tmp may be mounted noexec.
+# A private directory avoids collisions and preserves the current installation
+# until the candidate passes its smoke check. Execute as the invoking user.
+if [ -w "$INSTALL_DIR" ]; then
+  STAGING_DIR=$(mktemp -d "$INSTALL_DIR/.appsecai-install.XXXXXX")
+  cp "$TMP_FILE" "$STAGING_DIR/appsecai"
+  chmod 755 "$STAGING_DIR/appsecai"
+else
+  STAGING_USES_SUDO=1
+  STAGING_DIR=$(sudo mktemp -d "$INSTALL_DIR/.appsecai-install.XXXXXX")
+  sudo cp "$TMP_FILE" "$STAGING_DIR/appsecai"
+  sudo chmod 755 "$STAGING_DIR" "$STAGING_DIR/appsecai"
+fi
+STAGED_BINARY="$STAGING_DIR/appsecai"
+if [ "$OS_TYPE" = "macos" ]; then
+  if [ "$STAGING_USES_SUDO" -eq 1 ]; then
+    sudo xattr -d com.apple.quarantine "$STAGED_BINARY" 2>/dev/null || true
+  else
+    xattr -d com.apple.quarantine "$STAGED_BINARY" 2>/dev/null || true
+  fi
+fi
+echo -e "${BLUE}→${NC} Running install-time smoke check..."
+smoke_output=""
+if ! smoke_output=$("$STAGED_BINARY" --help 2>&1); then
+  echo -e "${RED}Error: Downloaded binary failed smoke check (--help)${NC}"
+  echo "Output:"
+  echo "$smoke_output"
+  rm -f "$TMP_FILE"
+  exit 1
+fi
+install_binary "$STAGED_BINARY" "$INSTALL_PATH"
 
 # Validate permissions immediately after install
 validate_and_set_permissions "$INSTALL_PATH"
@@ -376,16 +471,6 @@ validate_and_set_permissions "$INSTALL_PATH"
 # Remove quarantine attribute on macOS (prevents Gatekeeper warning)
 if [ "$OS_TYPE" = "macos" ]; then
   xattr -d com.apple.quarantine "$INSTALL_PATH" 2>/dev/null || true
-fi
-
-# Smoke check runs AFTER integrity verification and install
-echo -e "${BLUE}→${NC} Running install-time smoke check..."
-smoke_output=""
-if ! smoke_output=$("$INSTALL_PATH" --help 2>&1); then
-  echo -e "${RED}Error: Installed binary failed smoke check (--help)${NC}"
-  echo "Output:"
-  echo "$smoke_output"
-  exit 1
 fi
 
 # Verify installation
