@@ -128,6 +128,34 @@ BINARY_NAME="appsecai-${OS_TYPE}-${ARCH_TYPE}"
 echo "Detected system: ${OS_TYPE} ${ARCH_TYPE}"
 echo ""
 
+# Check the commands the installer runs before downloading anything, so a
+# minimal system fails here with a clear message rather than later with a
+# misleading verification error. Binary format checks read header bytes with
+# od instead of file(1), which minimal Linux images often omit.
+REQUIRED_COMMANDS="awk grep od tr"
+if [ "$OS_TYPE" = "macos" ]; then
+  REQUIRED_COMMANDS="$REQUIRED_COMMANDS otool codesign"
+fi
+missing_commands=""
+for required_command in $REQUIRED_COMMANDS; do
+  if ! command -v "$required_command" &> /dev/null; then
+    missing_commands="${missing_commands} ${required_command}"
+  fi
+done
+if [ -n "$missing_commands" ]; then
+  echo -e "${RED}Error: Missing required command(s):${missing_commands}${NC}"
+  echo "Install them with your system package manager, then run the installer again."
+  if [ "$OS_TYPE" = "macos" ]; then
+    echo "  otool and codesign: xcode-select --install"
+  else
+    echo "  od and tr are part of coreutils:"
+    echo "    Debian/Ubuntu: apt-get install coreutils"
+    echo "    Fedora/RHEL:   dnf install coreutils"
+    echo "    Alpine:        apk add coreutils"
+  fi
+  exit 1
+fi
+
 # Security: Validate URL uses HTTPS (except localhost for testing)
 validate_https() {
   local url="$1"
@@ -307,6 +335,25 @@ fi
 # Binary format and signature validation — after checksum, before install,
 # no execution of the downloaded file.
 # ---------------------------------------------------------------------------
+# Print the first N bytes of a file as lowercase hex with no separators.
+read_header_hex() {
+  local path="$1"
+  local byte_count="$2"
+  od -An -tx1 -v -N "$byte_count" "$path" | tr -d ' \t\n' | tr 'ABCDEF' 'abcdef'
+}
+
+report_format_error() {
+  local message="$1"
+  local header_hex="$2"
+  echo -e "${RED}Error: ${message}${NC}"
+  if [ -n "$header_hex" ]; then
+    echo "Details: file starts with bytes ${header_hex:0:40}"
+  else
+    echo "Details: file is empty"
+  fi
+  exit 1
+}
+
 validate_binary_format() {
   local file="$1"
 
@@ -317,49 +364,66 @@ validate_binary_format() {
     exit 1
   fi
 
-  local file_info
-  file_info=$(file "$file" 2>/dev/null || true)
+  # Both headers are little-endian on the supported platforms; 64 bytes
+  # covers the ELF64 and Mach-O 64-bit headers.
+  local header_hex
+  if ! header_hex=$(read_header_hex "$file" 64); then
+    echo -e "${RED}Error: Could not read the downloaded binary header with od${NC}"
+    exit 1
+  fi
 
   case "${OS_TYPE}-${ARCH_TYPE}" in
-    macos-arm64)
-      if ! echo "$file_info" | grep -q "Mach-O"; then
-        echo -e "${RED}Error: Downloaded file is not a macOS Mach-O executable${NC}"
-        echo "Details: $file_info"
-        exit 1
-      fi
-      if ! echo "$file_info" | grep -Eq "arm64"; then
-        echo -e "${RED}Error: Downloaded file architecture mismatch (expected arm64)${NC}"
-        echo "Details: $file_info"
-        exit 1
-      fi
-      ;;
-    macos-x64)
-      if ! echo "$file_info" | grep -q "Mach-O"; then
-        echo -e "${RED}Error: Downloaded file is not a macOS Mach-O executable${NC}"
-        echo "Details: $file_info"
-        exit 1
-      fi
-      if ! echo "$file_info" | grep -Eq "x86_64"; then
-        echo -e "${RED}Error: Downloaded file architecture mismatch (expected x64)${NC}"
-        echo "Details: $file_info"
-        exit 1
-      fi
-      ;;
     linux-x64)
-      if ! echo "$file_info" | grep -Eq "ELF 64-bit.*x86-64"; then
-        echo -e "${RED}Error: Downloaded file is not a Linux x64 ELF executable${NC}"
-        echo "Details: $file_info"
-        exit 1
+      # ELF magic 7f 45 4c 46, class 02 (64-bit), data 01 (little-endian),
+      # e_type 02 00 (executable) or 03 00 (position-independent executable).
+      if [ "${header_hex:0:12}" != "7f454c460201" ]; then
+        report_format_error "Downloaded file is not a Linux x64 ELF executable" "$header_hex"
       fi
+      case "${header_hex:32:4}" in
+        0200 | 0300) ;;
+        *) report_format_error "Downloaded file is not a Linux x64 ELF executable" "$header_hex" ;;
+      esac
+      # e_machine 3e 00 (x86-64).
+      if [ "${header_hex:36:4}" != "3e00" ]; then
+        report_format_error "Downloaded file architecture mismatch (expected x64)" "$header_hex"
+      fi
+      ;;
+    macos-arm64 | macos-x64)
+      # Mach-O 64-bit magic cf fa ed fe, filetype 02 00 00 00 (MH_EXECUTE).
+      if [ "${header_hex:0:8}" != "cffaedfe" ] || [ "${header_hex:24:8}" != "02000000" ]; then
+        report_format_error "Downloaded file is not a macOS Mach-O executable" "$header_hex"
+      fi
+      # cputype 0c 00 00 01 (arm64) or 07 00 00 01 (x86-64).
+      local expected_cpu_type="07000001"
+      if [ "$ARCH_TYPE" = "arm64" ]; then
+        expected_cpu_type="0c000001"
+      fi
+      if [ "${header_hex:8:8}" != "$expected_cpu_type" ]; then
+        report_format_error "Downloaded file architecture mismatch (expected ${ARCH_TYPE})" "$header_hex"
+      fi
+      ;;
+    *)
+      echo -e "${RED}Error: No binary format check for ${OS_TYPE} ${ARCH_TYPE}${NC}"
+      exit 1
       ;;
   esac
 
   if [ "$OS_TYPE" = "macos" ]; then
-    if ! otool -l "$file" | grep -q "LC_CODE_SIGNATURE"; then
-      echo -e "${RED}Error: Downloaded macOS binary is missing LC_CODE_SIGNATURE${NC}"
-      echo "This indicates a malformed/tampered artifact and it may be killed at launch."
+    local load_commands
+    if ! load_commands=$(otool -l "$file" 2>&1); then
+      echo -e "${RED}Error: otool could not read the downloaded macOS binary${NC}"
+      echo "Install the Xcode Command Line Tools with: xcode-select --install"
+      echo "Details: $load_commands"
       exit 1
     fi
+    case "$load_commands" in
+      *LC_CODE_SIGNATURE*) ;;
+      *)
+        echo -e "${RED}Error: Downloaded macOS binary is missing LC_CODE_SIGNATURE${NC}"
+        echo "This indicates a malformed/tampered artifact and it may be killed at launch."
+        exit 1
+        ;;
+    esac
     if ! codesign -dv --verbose=2 "$file" >/dev/null 2>&1; then
       echo -e "${RED}Error: Downloaded macOS binary has an invalid/unreadable code signature${NC}"
       echo "This indicates a malformed artifact and it may not execute."
